@@ -416,17 +416,6 @@ impl FitTo {
             FitTo::Zoom(z) => size.scale_by(z),
         }
     }
-
-    fn fit_to_transform(&self, original_size: tiny_skia::Size) -> tiny_skia::Transform {
-        let target_size = match self.fit_to_size(original_size) {
-            Some(v) => v,
-            None => return tiny_skia::Transform::default(),
-        };
-        tiny_skia::Transform::from_scale(
-            target_size.width() / original_size.width(),
-            target_size.height() / original_size.height(),
-        )
-    }
 }
 
 fn list_fonts(args: &FontArgs) {
@@ -703,74 +692,48 @@ fn query_bbox(tree: &usvg::Tree) -> Result<(), String> {
 fn render_svg(args: &Args, tree: &usvg::Tree) -> Result<tiny_skia::Pixmap, String> {
     let now = std::time::Instant::now();
 
-    let mut img = if let Some(ref id) = args.export_id {
-        let node = match tree.node_by_id(id) {
-            Some(node) => node,
-            None => return Err(format!("SVG doesn't have '{}' ID", id)),
-        };
-
+    let mut source_size = tree.size();
+    let selected = if let Some(ref id) = args.export_id {
+        let node = tree
+            .node_by_id(id)
+            .ok_or_else(|| format!("SVG doesn't have '{}' ID", id))?;
         let bbox = node.abs_layer_bounding_box().ok_or("node has zero size")?;
-
-        let size = args
-            .fit_to
-            .fit_to_size(bbox.size())
-            .ok_or("target size is zero")?;
-
-        // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
-        let mut pixmap =
-            tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
-                .ok_or("cannot create pixmap")?;
-
-        let ts = args.fit_to.fit_to_transform(tree.size());
-
-        resvg::render_node(node, ts, &mut pixmap.as_mut());
-
-        if args.export_area_page {
-            // TODO: add offset support to render_node() so we would not need an additional pixmap
-
-            let size = args
-                .fit_to
-                .fit_to_size(tree.size())
-                .ok_or("target size is zero")?;
-
-            // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
-            let mut page_pixmap =
-                tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
-                    .ok_or("cannot create pixmap")?;
-
-            page_pixmap.draw_pixmap(
-                bbox.x() as i32,
-                bbox.y() as i32,
-                pixmap.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::default(),
-                None,
-            );
-            page_pixmap
-        } else {
-            pixmap
+        if !args.export_area_page {
+            source_size = bbox.size();
         }
+        Some((node, bbox))
     } else {
-        let size = args
-            .fit_to
-            .fit_to_size(tree.size())
-            .ok_or("target size is zero")?;
-
-        // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
-        let mut pixmap =
-            tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
-                .ok_or("cannot create pixmap")?;
-
-        let ts = args.fit_to.fit_to_transform(tree.size());
-
-        resvg::render(tree, ts, &mut pixmap.as_mut());
-
-        if args.export_area_drawing {
-            trim_pixmap(tree, ts, &pixmap).unwrap_or(pixmap)
-        } else {
-            pixmap
-        }
+        None
     };
+
+    let size = args
+        .fit_to
+        .fit_to_size(source_size)
+        .ok_or("target size is zero")?;
+    let ts = tiny_skia::Transform::from_scale(
+        size.width() / source_size.width(),
+        size.height() / source_size.height(),
+    );
+
+    // Pixmap's width is limited by i32::MAX/4, we handle the creation error.
+    let mut img = tiny_skia::Pixmap::new(size.width().ceil() as u32, size.height().ceil() as u32)
+        .ok_or("cannot create pixmap")?;
+
+    if let Some((node, bbox)) = selected {
+        // render_node aligns the layer to the origin. Restore its position in
+        // page coordinates before applying the output scale.
+        let ts = if args.export_area_page {
+            ts.pre_translate(bbox.x(), bbox.y())
+        } else {
+            ts
+        };
+        resvg::render_node(node, ts, &mut img.as_mut());
+    } else {
+        resvg::render(tree, ts, &mut img.as_mut());
+        if args.export_area_drawing {
+            img = trim_pixmap(tree, ts, &img).unwrap_or(img);
+        }
+    }
 
     // Keep the output background out of the SVG's blend operations.
     if let Some(background) = args.background {

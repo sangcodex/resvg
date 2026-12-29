@@ -82,30 +82,15 @@ fn render_node_filter_with_transform_on_shape() {
 }
 
 #[cfg(feature = "memmap-fonts")] // Required by the resvg binary.
-#[test]
-fn cli_background_is_not_a_blend_backdrop() {
+mod cli {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="1">
-        <g id="ink" style="mix-blend-mode:screen">
-            <path fill="red" d="M0 0h1v1H0z M2 0h1v1H2z"/>
-        </g>
-    </svg>"#;
-    let red = PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
-    let white = PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
-
-    for export in [
-        &[][..],
-        &["--export-area-drawing"],
-        &["--export-id", "ink"],
-        &["--export-id", "ink", "--export-area-page"],
-    ] {
+    fn render(svg: &[u8], args: &[&str]) -> Pixmap {
         let mut child = Command::new(env!("CARGO_BIN_EXE_resvg"))
             .args(["--skip-system-fonts", "--resources-dir", "."])
-            .args(["--background", "white"])
-            .args(export)
+            .args(args)
             .args(["-", "-c"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -114,7 +99,59 @@ fn cli_background_is_not_a_blend_backdrop() {
         child.stdin.take().unwrap().write_all(svg).unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        let image = Pixmap::decode_png(&output.stdout).unwrap();
-        assert_eq!(image.pixels(), [red, white, red], "{export:?}");
+        Pixmap::decode_png(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn background_is_not_a_blend_backdrop() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="1">
+            <g id="ink" style="mix-blend-mode:screen">
+                <path fill="red" d="M0 0h1v1H0z M2 0h1v1H2z"/>
+            </g>
+        </svg>"#;
+        let red = PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
+        let white = PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
+
+        for export in [
+            &[][..],
+            &["--export-area-drawing"],
+            &["--export-id", "ink"],
+            &["--export-id", "ink", "--export-area-page"],
+        ] {
+            let mut args = vec!["--background", "white"];
+            args.extend_from_slice(export);
+            let image = render(svg, &args);
+            assert_eq!(image.pixels(), [red, white, red], "{export:?}");
+        }
+    }
+
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8">
+        <rect width="1" height="1"/>
+        <rect id="panel" x="2.5" y="1.5" width="4" height="2" fill="red"/>
+    </svg>"#;
+
+    #[test]
+    fn export_id_fits_the_selected_node() {
+        for (flag, value) in [("--width", "8"), ("--height", "4")] {
+            let image = render(SVG, &["--export-id", "panel", flag, value]);
+            assert_eq!((image.width(), image.height()), (8, 4));
+            assert!(image.pixels().iter().all(|p| p.alpha() == 255));
+        }
+    }
+
+    #[test]
+    fn export_id_scales_the_position_on_the_page() {
+        let image = render(
+            SVG,
+            &["--export-id", "panel", "--export-area-page", "--zoom", "2"],
+        );
+        assert_eq!((image.width(), image.height()), (20, 16));
+        for y in 0..16 {
+            for x in 0..20 {
+                let inside = (5..13).contains(&x) && (3..7).contains(&y);
+                let alpha = if inside { 255 } else { 0 };
+                assert_eq!(image.pixel(x, y).unwrap().alpha(), alpha, "({x}, {y})");
+            }
+        }
     }
 }
